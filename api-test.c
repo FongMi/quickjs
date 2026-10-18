@@ -1737,6 +1737,32 @@ static JSValue make_external_ab(JSContext *ctx, uint8_t **pbuf, size_t len,
     return obj;
 }
 
+static void exchange_resizable_array_buffer_allocator(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    uint8_t *buf;
+    JSValue obj = make_external_ab(ctx, &buf, 8, 16, transfer_realloc_func);
+    JSReallocArrayBufferDataFunc *hook = NULL;
+    void *opaque = &buf;
+    int ret = JS_ExchangeArrayBufferAllocator(ctx, obj, &hook, &opaque);
+    assert(ret == -1 && !hook && opaque == &buf);
+    JS_FreeValue(ctx, JS_GetException(ctx));
+
+    hook = transfer_realloc_func;
+    ret = JS_ExchangeArrayBufferAllocator(ctx, obj, &hook, &opaque);
+    assert(ret == 0 && hook == transfer_realloc_func && !opaque);
+    JSValue resized = eval(ctx, "ab.resize(12)");
+    assert(!JS_IsException(resized));
+    JS_FreeValue(ctx, resized);
+    size_t size;
+    uint8_t *data = JS_GetArrayBuffer(ctx, &size, obj);
+    assert(data && size == 12 && data[7] == 0xAB && data[11] == 0);
+    JS_FreeValue(ctx, obj);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void transfer_external_array_buffer(void)
 {
     JSValue obj, ret, exc, det;
@@ -2867,6 +2893,7 @@ int main(void)
     detach_array_buffer_free_once();
     typed_array_sort_index_overflow();
     transfer_external_array_buffer();
+    exchange_resizable_array_buffer_allocator();
     resize_external_array_buffer();
     transfer_default_managed_array_buffer();
     get_class_name();
