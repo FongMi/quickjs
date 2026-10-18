@@ -1007,6 +1007,7 @@ typedef struct JSArrayBuffer {
     int byte_length; /* 0 if detached */
     int max_byte_length; /* -1 if not resizable; >= byte_length otherwise */
     uint8_t detached;
+    uint8_t transfer_protected;
     uint8_t immutable;
     uint8_t shared; /* if shared, the array buffer cannot be detached */
     uint8_t wasm_memory; // only the engine can detach it
@@ -60158,6 +60159,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     }
     init_list_head(&abuf->array_list);
     abuf->detached = false;
+    abuf->transfer_protected = false;
     abuf->immutable = false;
     abuf->wasm_memory = false;
     abuf->shared = (class_id == JS_CLASS_SHARED_ARRAY_BUFFER);
@@ -60215,6 +60217,11 @@ JSValue JS_NewArrayBuffer(JSContext *ctx, uint8_t *buf, size_t len,
     return js_array_buffer_constructor3(ctx, JS_UNDEFINED, len, pmax_len,
                                         class_id, buf, realloc_func, opaque,
                                         false);
+}
+
+bool JS_IsSharedArrayBuffer(JSValueConst obj)
+{
+    return JS_GetClassID(obj) == JS_CLASS_SHARED_ARRAY_BUFFER;
 }
 
 bool JS_IsArrayBuffer(JSValueConst obj) {
@@ -60404,6 +60411,13 @@ static JSValue js_array_buffer_get_resizable(JSContext *ctx,
     return js_bool(array_buffer_is_resizable(abuf));
 }
 
+void JS_SetArrayBufferDetachable(JSContext *ctx, JSValueConst obj, bool detachable)
+{
+    JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
+    if (abuf)
+        abuf->transfer_protected = !detachable;
+}
+
 void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
 {
     JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
@@ -60491,6 +60505,35 @@ static bool array_buffer_is_resizable(const JSArrayBuffer *abuf)
     return abuf->max_byte_length >= 0;
 }
 
+int JS_ExchangeArrayBufferAllocator(JSContext *ctx, JSValueConst obj,
+    JSReallocArrayBufferDataFunc **realloc_func, void **opaque)
+{
+    JSArrayBuffer *abuf = js_get_array_buffer(ctx, obj);
+    JSReallocArrayBufferDataFunc *previous;
+    void *previous_opaque;
+    if (!abuf)
+        return -1;
+    if (abuf->wasm_memory) {
+        JS_ThrowTypeError(ctx, "Cannot exchange the allocator of a WebAssembly.Memory buffer");
+        return -1;
+    }
+    if (abuf->detached || abuf->shared || !abuf->realloc_func) {
+        JS_ThrowTypeError(ctx, "Expected an attached, managed, non-shared ArrayBuffer");
+        return -1;
+    }
+    if (array_buffer_is_resizable(abuf) && !*realloc_func) {
+        JS_ThrowTypeError(ctx, "Resizable ArrayBuffers require a realloc function");
+        return -1;
+    }
+    previous = abuf->realloc_func;
+    previous_opaque = abuf->opaque;
+    abuf->realloc_func = *realloc_func;
+    abuf->opaque = *opaque;
+    *realloc_func = previous;
+    *opaque = previous_opaque;
+    return 0;
+}
+
 static void js_array_buffer_update_typed_arrays(JSArrayBuffer *abuf)
 {
     uint32_t size_log2, size_elem;
@@ -60561,6 +60604,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
         return JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
     if (abuf->wasm_memory)
         return JS_ThrowTypeError(ctx, "cannot transfer a WebAssembly.Memory buffer");
+    if (abuf->transfer_protected)
+        return JS_ThrowTypeError(ctx, "array buffer is not transferable");
     if (abuf->detached)
         return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
     pmax_len = NULL;
@@ -63038,6 +63083,32 @@ static JSObject *get_dataview(JSContext *ctx, JSValueConst this_val)
         return NULL;
     }
     return p;
+}
+
+JSValue JS_GetBufferRange(JSContext *ctx, JSValueConst obj,
+    size_t *offset, size_t *length)
+{
+    JSObject *p;
+    JSTypedArray *ta;
+    if (JS_IsArrayBuffer(obj) || JS_IsSharedArrayBuffer(obj)) {
+        JS_GetArrayBuffer(ctx, length, obj);
+        if (JS_HasException(ctx))
+            return JS_EXCEPTION;
+        *offset = 0;
+        return js_dup(obj);
+    }
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(obj)->class_id == JS_CLASS_DATAVIEW) {
+        p = get_dataview(ctx, obj);
+        if (dataview_is_oob(p))
+            return JS_ThrowTypeErrorArrayBufferOOB(ctx);
+        ta = p->u.typed_array;
+        *offset = ta->offset;
+        *length = ta->track_rab
+            ? ta->buffer->u.array_buffer->byte_length - ta->offset : ta->length;
+        return js_dup(JS_MKPTR(JS_TAG_OBJECT, ta->buffer));
+    }
+    return JS_GetTypedArrayBuffer(ctx, obj, offset, length, NULL);
 }
 
 static JSValue js_dataview_get_buffer(JSContext *ctx, JSValueConst this_val)
