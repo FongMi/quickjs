@@ -1379,6 +1379,13 @@ static int eval_buf(JSContext *ctx, const char *buf, size_t buf_len,
                 res_val = JS_EXCEPTION;
                 break;
             } else if (ret == 0) {
+                /* A local module can await a host event, such as a timer. */
+                if (local && ret_promise &&
+                    JS_PromiseState(ctx, promise) == JS_PROMISE_PENDING &&
+                    js_std_loop(ctx)) {
+                    res_val = JS_EXCEPTION;
+                    break;
+                }
                 if (is_async) {
                     /* test if the test called $DONE() once */
                     if (tls->async_done != 1) {
