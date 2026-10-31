@@ -693,6 +693,7 @@ typedef enum {
     JS_WEAK_REF_KIND_MAP,
     JS_WEAK_REF_KIND_WEAK_REF,
     JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY,
+    JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN,
 } JSWeakRefKindEnum;
 
 typedef struct JSWeakRefRecord {
@@ -64382,10 +64383,29 @@ static void delete_finrec_weakref(JSRuntime *rt, JSFinRecEntry *fre)
     js_free_rt(rt, wr);
 }
 
+static void delete_finrec_token_weakref(JSRuntime *rt, JSFinRecEntry *fre)
+{
+    JSWeakRefRecord **pwr, *wr;
+
+    if (JS_IsUndefined(fre->token))
+        return;
+    pwr = get_first_weak_ref(fre->token);
+    for (;;) {
+        wr = *pwr;
+        assert(wr != NULL);
+        if (wr->kind == JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN &&
+            wr->u.fin_rec_entry == fre)
+            break;
+        pwr = &wr->next_weak_ref;
+    }
+    *pwr = wr->next_weak_ref;
+    fre->token = JS_UNDEFINED;
+    js_free_rt(rt, wr);
+}
+
 static void js_finrec_free(JSRuntime *rt, JSFinRecEntry *fre)
 {
     JS_FreeValueRT(rt, fre->held_val);
-    JS_FreeValueRT(rt, fre->token);
     JS_FreeValueRT(rt, fre->cb);
     js_free_context(fre->ctx);
     js_free_rt(rt, fre);
@@ -64401,6 +64421,7 @@ static void js_finrec_finalizer(JSRuntime *rt, JSValueConst val)
         list_for_each_safe(el, el1, &frd->entries) {
             JSFinRecEntry *fre = list_entry(el, JSFinRecEntry, link);
             delete_finrec_weakref(rt, fre);
+            delete_finrec_token_weakref(rt, fre);
         }
         /* second pass to actually free all objects. */
         list_for_each_safe(el, el1, &frd->entries) {
@@ -64423,7 +64444,6 @@ static void js_finrec_mark(JSRuntime *rt, JSValueConst val,
         list_for_each(el, &frd->entries) {
             JSFinRecEntry *fre = list_entry(el, JSFinRecEntry, link);
             JS_MarkValue(rt, fre->held_val, mark_func);
-            JS_MarkValue(rt, fre->token, mark_func);
             JS_MarkValue(rt, fre->cb, mark_func);
             mark_func(rt, &fre->ctx->header);
         }
@@ -64482,15 +64502,29 @@ static JSValue js_finrec_register(JSContext *ctx, JSValueConst this_val,
         js_free(ctx, fre);
         return JS_EXCEPTION;
     }
+    JSWeakRefRecord *token_wr = NULL;
+    if (!JS_IsUndefined(token)) {
+        token_wr = js_malloc(ctx, sizeof(*token_wr));
+        if (!token_wr) {
+            js_free(ctx, wr);
+            js_free(ctx, fre);
+            return JS_EXCEPTION;
+        }
+    }
     fre->cb = js_dup(frd->cb);
     fre->ctx = js_dup_context(frd->ctx);
     fre->target = target;
     fre->held_val = js_dup(held_val);
-    fre->token = js_dup(token);
+    fre->token = token;
     list_add_tail(&fre->link, &frd->entries);
     wr->kind = JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY;
     wr->u.fin_rec_entry = fre;
     insert_weakref_record(target, wr);
+    if (token_wr) {
+        token_wr->kind = JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN;
+        token_wr->u.fin_rec_entry = fre;
+        insert_weakref_record(token, token_wr);
+    }
 
     return JS_UNDEFINED;
 }
@@ -64519,6 +64553,7 @@ static JSValue js_finrec_unregister(JSContext *ctx, JSValueConst this_val, int a
         if (js_same_value(ctx, fre->token, token)) {
             list_del(&fre->link);
             delete_finrec_weakref(ctx->rt, fre);
+            delete_finrec_token_weakref(ctx->rt, fre);
             list_add_tail(&fre->link, &removed);
         }
     }
@@ -64612,6 +64647,10 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
             wrd = wr->u.weak_ref_data;
             wrd->target = JS_UNDEFINED;
             break;
+        case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN:
+            fre = wr->u.fin_rec_entry;
+            fre->token = JS_UNDEFINED;
+            break;
         case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY:
             fre = wr->u.fin_rec_entry;
             list_del(&fre->link);
@@ -64635,6 +64674,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
             wrd = wr->u.weak_ref_data;
             JS_SetOpaqueInternal(wrd->obj, &js_weakref_sentinel);
             js_free_rt(rt, wrd);
+            break;
+        case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN:
             break;
         case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY: {
             fre = wr->u.fin_rec_entry;
@@ -64662,6 +64703,7 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
                 args[1] = fre->held_val;
                 js_enqueue_job(fre->ctx, js_finrec_job, 2, args, JS_UNDEFINED);
             }
+            delete_finrec_token_weakref(rt, fre);
             js_finrec_free(rt, fre);
             break;
         }
