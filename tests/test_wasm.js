@@ -1,4 +1,8 @@
 import {assert, assertThrows} from "./assert.js"
+import {setTimeout} from "qjs:os"
+
+// The host releases kept WeakRef targets after draining the job queue.
+const nextJob = () => new Promise(resolve => setTimeout(resolve, 0))
 
 // (module
 //   (type $t (func (param i32 i32) (result i32)))
@@ -736,7 +740,7 @@ async function test_cycles() {
                 refs.push(new WeakRef(o))
         }
     })()
-    await 0 // WeakRef targets stay alive until the end of the job
+    await nextJob()
     gc()
     assert(refs.filter(r => r.deref()).length, 0)
 }
@@ -901,12 +905,12 @@ async function test_reference_cycles() {
         keep = new WebAssembly.Global({value: "anyfunc", mutable: true}, i.exports.seven)
         refs.push(new WeakRef(i))
     })()
-    await 0 // WeakRef targets stay alive until the end of the job
+    await nextJob()
     gc()
     assert(refs.filter(r => r.deref()).length, 1)
     assert(keep.value(), 7)
     keep = null
-    await 0
+    await nextJob()
     gc()
     assert(refs.filter(r => r.deref()).length, 0)
 }
